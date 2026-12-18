@@ -13,6 +13,23 @@ logger = logging.getLogger(__name__)
 #   S = session number, T = turn inside that session, date = UTC day of the session.
 ANCHOR_RE = re.compile(r"\[S(\d{3,})\|T(\d{4,})\|(\d{4}-\d{2}-\d{2}|undated)\]")
 
+# Ordering questions ("in which order did I bring up ...") name a topic, never the events themselves.
+# The wording that marks them, and the filler words that carry no topic, are listed here in the open.
+ORDERING_RE = re.compile(
+    r"\b(in\s+order|order\s+in\s+which|the\s+order\s+of|in\s+what\s+order|chronolog\w*|"
+    r"sequence\s+of|came\s+first|happened\s+first)\b", re.I)
+_CUE_RE = re.compile(r"\b(?:including|such\s+as|namely|specifically)\b|e\.g\.|:", re.I)
+_PART_SPLIT_RE = re.compile(r"[,;]|\bthen\b", re.I)
+_FILLER = frozenset("""
+can could would will you please list walk me through tell give show the order in which i how we my our your
+brought bring up different aspect aspects idea ideas concept concepts topic topics way ways across throughout
+during conversation conversations chat chats discussion discussions mention only and or items item sequence
+chronological chronologically first then next later of to a an on for with about related regarding what was
+were is are did do does at by from into that this these those it its their them
+one two three four five six seven eight nine ten
+""".split())
+MAX_PARTS = 3
+
 
 class CachlyClient(BaseApiClient):
     """cachly AI Brain client (self-hosted add/search service, AML memory-api-v1.1).
@@ -34,6 +51,12 @@ class CachlyClient(BaseApiClient):
                                     (session, turn), oldest first. Unset/other: keep the service
                                     order (default). Records without an anchor keep their place
                                     after the anchored ones.
+        AML_FANOUT                - "ordering": for questions that ask for an ORDER of events
+                                    (wording pattern ORDERING_RE), search the question, its topic
+                                    words and any enumerated parts separately, merge, drop
+                                    duplicates and keep at most top_k records. Needs
+                                    CACHLY_ANCHORS=1 and AML_SORT=chrono (the merge of several
+                                    time-ordered lists is only ordered by the anchors). Default off.
 
     Search returns the top records as text, one per line. When the service orders
     them oldest first (``"ordnung": "zeit"``), the first line says so.
@@ -65,6 +88,12 @@ class CachlyClient(BaseApiClient):
         self._sort = env_str("AML_SORT", "").strip().lower()
         if self._sort not in ("", "chrono"):
             raise ValueError(f"AML_SORT must be 'chrono' or unset, got {self._sort!r}")
+        self._fanout = env_str("AML_FANOUT", "").strip().lower()
+        if self._fanout not in ("", "ordering"):
+            raise ValueError(f"AML_FANOUT must be 'ordering' or unset, got {self._fanout!r}")
+        if self._fanout and not (self._anchors and self._sort == "chrono"):
+            raise ValueError("AML_FANOUT=ordering needs CACHLY_ANCHORS=1 and AML_SORT=chrono: the merged "
+                             "result of several searches is only put in order by the anchors")
         self._session_counter = {}
 
     @staticmethod
@@ -152,8 +181,8 @@ class CachlyClient(BaseApiClient):
         if not result.get("success") or result.get("request_id") != payload["request_id"]:
             raise RuntimeError(f"cachly add incomplete: {result}")
 
-    def search(self, query, user_id, top_k):
-        """Return plain text: one stored memory (full lesson text) per line, in recall order."""
+    def _search_once(self, query, user_id, top_k):
+        """One POST /v1/memory/search. Returns (records, service_says_oldest_first)."""
         payload = {"query": query, "user_id": user_id, "top_k": top_k}
 
         def _do():
@@ -162,8 +191,17 @@ class CachlyClient(BaseApiClient):
             return resp.json()
 
         res = self._retry(_do)
-        lines = [d.get("content", "") for d in res.get("data", [])]
-        ordered = res.get("ordnung") == "zeit"
+        return res.get("data", []), res.get("ordnung") == "zeit"
+
+    def search(self, query, user_id, top_k):
+        """Return plain text: one stored memory (full lesson text) per line, in recall order."""
+        plan = self.plan_queries(query, top_k) if self._fanout else None
+        if plan:
+            lines = self._search_fanout(query, plan, user_id, top_k)
+            ordered = False
+        else:
+            records, ordered = self._search_once(query, user_id, top_k)
+            lines = [d.get("content", "") for d in records]
         if self._sort == "chrono" and lines:
             lines = self.sort_chrono(lines)
             ordered = True
@@ -172,6 +210,71 @@ class CachlyClient(BaseApiClient):
         if lines and ordered:
             lines.insert(0, self.TIME_ORDER_NOTE)
         return "\n".join(lines)
+
+    # AML_FANOUT=ordering ----------------------------------------------
+    @classmethod
+    def ordering_intent(cls, question):
+        """True when the question asks for the ORDER of things (wording pattern, see ORDERING_RE)."""
+        return bool(ORDERING_RE.search(question or ""))
+
+    @staticmethod
+    def topic_words(text):
+        """The words of ``text`` that name a topic: filler, numbers and pronouns removed, order kept."""
+        found = re.findall(r"[A-Za-z0-9][A-Za-z0-9'_\-]*", text or "")
+        return " ".join(w for w in found if w.lower() not in _FILLER)
+
+    @classmethod
+    def split_parts(cls, question):
+        """Parts the question itself enumerates ("including A, then B, C"); [] when it names none."""
+        cue = _CUE_RE.search(question or "")
+        if not cue:
+            return []
+        tail = question[cue.end():].split("?")[0]
+        parts = []
+        for piece in _PART_SPLIT_RE.split(tail):
+            words = cls.topic_words(piece)
+            if words and words not in parts:
+                parts.append(words)
+        return parts[:MAX_PARTS]
+
+    @classmethod
+    def plan_queries(cls, question, top_k):
+        """[(query, k), ...] with sum(k) == top_k, or None to search the plain way.
+
+        Never more than ``top_k`` records in total, so the answer model sees the same context
+        budget as in every other run. The first query is the question itself and gets the remainder.
+        """
+        if not cls.ordering_intent(question):
+            return None
+        queries = [question]
+        cue = _CUE_RE.search(question)
+        head = question[:cue.start()] if cue else question  # the topic is what stands before an enumeration
+        for extra in [cls.topic_words(head)] + cls.split_parts(question):
+            if extra and extra.lower() not in (q.lower() for q in queries):
+                queries.append(extra)
+        if len(queries) < 2 or top_k < len(queries):
+            return None
+        each, rest = divmod(top_k, len(queries))
+        return [(q, each + (rest if i == 0 else 0)) for i, q in enumerate(queries)]
+
+    def _search_fanout(self, question, plan, user_id, top_k):
+        merged, seen = [], set()
+
+        def take(records):
+            for rec in records:
+                if len(merged) >= top_k:
+                    return
+                ident = rec.get("id") or rec.get("content", "")
+                if ident not in seen:
+                    seen.add(ident)
+                    merged.append(rec.get("content", ""))
+
+        for q, k in plan:
+            take(self._search_once(q, user_id, k)[0])
+        if len(merged) < top_k:
+            # Overlap between the searches left room: top up from the plain question.
+            take(self._search_once(question, user_id, top_k)[0])
+        return merged
 
     @staticmethod
     def anchor_key(text):

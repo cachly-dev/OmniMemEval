@@ -388,5 +388,141 @@ class TestCachlyAnchorsAndChrono(unittest.TestCase):
                 CachlyClient()
 
 
+class TestCachlyOrderingFanout(unittest.TestCase):
+    """0-USD: AML_FANOUT=ordering searches an ordering question in parts (no service, no LLM)."""
+
+    Q = ("Can you list the order in which I brought up different aspects of implementing the city "
+         "autocomplete feature across our conversations, in order? Mention ONLY and ONLY five items.")
+    TOPIC = "implementing city autocomplete feature"
+    ON = {"CACHLY_ANCHORS": "1", "AML_SORT": "chrono", "AML_FANOUT": "ordering"}
+
+    def _client(self, **env):
+        base = {"CACHLY_AML_URL": URL, "CACHLY_AML_KEY": "k"}
+        base.update(env)
+        patcher = patch.dict(os.environ, base, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return CachlyClient()
+
+    @staticmethod
+    def _service(answers, default=()):
+        """post mock: answers maps query -> records; every call is recorded in .calls."""
+        calls = []
+
+        def post(url, json=None, timeout=None):
+            calls.append((json["query"], json["top_k"]))
+            return _response(200, {"data": list(answers.get(json["query"], default)), "ordnung": "zeit"})
+
+        mock = Mock(side_effect=post)
+        mock.calls = calls
+        return mock
+
+    @staticmethod
+    def _rec(i, session=1):
+        return {"id": f"aml:{i:02d}", "content": f"[S{session:03d}|T{i:04d}|2024-03-05] message {i}"}
+
+    # configuration ----------------------------------------------------
+    def test_default_is_off_and_one_plain_call(self):
+        c = self._client()
+        c._session.post = self._service({self.Q: [self._rec(1)]})
+        c.search(self.Q, "u", 20)
+        self.assertEqual(c._session.post.calls, [(self.Q, 20)])
+
+    def test_bad_value_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "AML_FANOUT"):
+            self._client(**{**self.ON, "AML_FANOUT": "all"})
+
+    def test_needs_anchors_and_chrono_sort(self):
+        for missing in ("CACHLY_ANCHORS", "AML_SORT"):
+            env = {k: v for k, v in self.ON.items() if k != missing}
+            with self.assertRaisesRegex(ValueError, "CACHLY_ANCHORS=1 and AML_SORT=chrono"):
+                self._client(**env)
+
+    # wording pattern and topic words ----------------------------------
+    def test_ordering_intent(self):
+        yes = [self.Q, "In what order did I mention the trips?", "Which came first, the move or the new job?",
+               "List my plans chronologically.", "What was the sequence of events?"]
+        no = ["What is my favourite tea?", "How many sessions did I book?", "Tell me about my order of tea."]
+        self.assertTrue(all(CachlyClient.ordering_intent(q) for q in yes))
+        self.assertFalse(any(CachlyClient.ordering_intent(q) for q in no))
+
+    def test_topic_words_drop_filler_keep_content_in_order(self):
+        self.assertEqual(CachlyClient.topic_words(self.Q.split(" across ")[0]), self.TOPIC)
+        self.assertEqual(CachlyClient.topic_words("Mention ONLY and ONLY five items."), "")
+        self.assertEqual(CachlyClient.topic_words("city"), "city")  # one content word is a topic
+
+    def test_split_parts_only_from_an_enumeration_in_the_question(self):
+        self.assertEqual(CachlyClient.split_parts(self.Q), [])
+        q = ("List the order in which I brought up classifying triangles, including how I first "
+             "approached understanding types, then moved on to calculating areas, comparing angles?")
+        self.assertEqual(CachlyClient.split_parts(q),
+                         ["approached understanding types", "moved calculating areas", "comparing angles"])
+
+    # plan -------------------------------------------------------------
+    def test_plan_question_plus_topic_splits_the_budget(self):
+        plan = CachlyClient.plan_queries(self.Q, 20)
+        self.assertEqual(plan, [(self.Q, 10), (self.TOPIC, 10)])
+
+    def test_plan_budget_sums_to_top_k_and_remainder_goes_to_the_question(self):
+        q = ("List the order in which I brought up triangles, including areas, then perimeter, "
+             "then angles, then proofs?")
+        plan = CachlyClient.plan_queries(q, 22)
+        self.assertEqual(sum(k for _, k in plan), 22)
+        self.assertEqual(plan[0][1], max(k for _, k in plan))
+
+    def test_plan_none_for_plain_questions_and_tiny_budgets(self):
+        self.assertIsNone(CachlyClient.plan_queries("What is my favourite tea?", 20))
+        self.assertIsNone(CachlyClient.plan_queries(self.Q, 1))
+        self.assertIsNone(CachlyClient.plan_queries("In what order? Mention ONLY five items.", 20))  # no topic words
+
+    # search -----------------------------------------------------------
+    def test_fanout_searches_question_and_topic_and_merges_in_chrono_order(self):
+        c = self._client(**self.ON)
+        c._session.post = self._service({
+            self.Q: [self._rec(9), self._rec(2)],
+            self.TOPIC: [self._rec(5), self._rec(2)],
+        })
+        out = c.search(self.Q, "u", 20).split("\n")
+        self.assertEqual(c._session.post.calls[:2], [(self.Q, 10), (self.TOPIC, 10)])
+        self.assertEqual(out[0], CachlyClient.TIME_ORDER_NOTE)
+        self.assertEqual([t.split("] ")[1] for t in out[1:]], ["message 2", "message 5", "message 9"])
+
+    def test_duplicates_are_dropped_by_id(self):
+        c = self._client(**self.ON)
+        c._session.post = self._service({self.Q: [self._rec(1)], self.TOPIC: [self._rec(1)]})
+        out = c.search(self.Q, "u", 20).split("\n")
+        self.assertEqual(len([t for t in out if t.endswith("message 1")]), 1)
+
+    def test_room_left_by_overlap_is_filled_from_the_plain_question(self):
+        c = self._client(**self.ON)
+        full = [self._rec(i) for i in range(1, 21)]
+        c._session.post = self._service({self.Q: full, self.TOPIC: full[:3]})
+        # this service ignores top_k and returns 20 for Q; the merge still stops at 20
+        out = c.search(self.Q, "u", 20).split("\n")
+        self.assertEqual(len(out) - 1, 20)
+        c2 = self._client(**self.ON)
+        c2._session.post = self._service({self.Q: [self._rec(1)], self.TOPIC: [self._rec(1)]})
+        c2.search(self.Q, "u", 20)
+        self.assertEqual(c2._session.post.calls[-1], (self.Q, 20))  # top-up call
+
+    def test_never_more_than_top_k_records(self):
+        c = self._client(**self.ON)
+        many = [self._rec(i) for i in range(1, 31)]
+        c._session.post = self._service({}, default=many)
+        out = c.search(self.Q, "u", 20).split("\n")
+        self.assertLessEqual(len(out) - 1, 20)
+
+    def test_plain_question_with_flag_on_is_one_plain_call(self):
+        c = self._client(**self.ON)
+        c._session.post = self._service({"What is my favourite tea?": [self._rec(1)]})
+        c.search("What is my favourite tea?", "u", 20)
+        self.assertEqual(c._session.post.calls, [("What is my favourite tea?", 20)])
+
+    def test_no_hits_stays_empty(self):
+        c = self._client(**self.ON)
+        c._session.post = self._service({})
+        self.assertEqual(c.search(self.Q, "u", 20), "")
+
+
 if __name__ == "__main__":
     unittest.main()

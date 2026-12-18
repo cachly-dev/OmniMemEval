@@ -86,6 +86,7 @@ A message that shares a photo keeps the photo description LoCoMo ships with it
 | `CACHLY_SEARCH_TIMEOUT` | `120` | Seconds per search call. |
 | `CACHLY_ANCHORS` | unset | `1` puts a visible `[S003\|T0012\|2024-03-05]` anchor (session, turn, UTC day) before every added message. Opt-in, so LoCoMo runs stay unchanged. |
 | `AML_SORT` | unset | `chrono` orders the returned records by their anchors (session, then turn), oldest first, and says so in the first line. Needs `CACHLY_ANCHORS=1` at add time; records without an anchor stay at the end. |
+| `AML_FANOUT` | unset | `ordering` searches a question that asks for an ORDER of events (wording pattern `ORDERING_RE` in `cachly_client.py`: "in order", "order in which", "chronolog...", "came first") in parts: the question, its topic words, and any parts the question itself enumerates. Results are merged, duplicates dropped by record id, and cut to `TOPK` records, so the answer model never sees more than in other runs. Needs `CACHLY_ANCHORS=1` and `AML_SORT=chrono`. Off by default; no reported result used it. |
 | `TOPK` | `20` | Records requested per query. |
 | `LLM_WORKERS` | `10` | Runner default. |
 
