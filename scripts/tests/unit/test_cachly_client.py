@@ -268,5 +268,125 @@ class TestCachlyLocomoSharedStore(unittest.TestCase):
         self.assertEqual(merged.count("Caroline: Hi Mel!"), 1)
 
 
+class TestCachlyAnchorsAndChrono(unittest.TestCase):
+    """0-USD: visible [Sxxx|Tyyyy|date] anchors and AML_SORT=chrono (no service, no LLM)."""
+
+    def _client(self, **env):
+        base = {"CACHLY_AML_URL": URL, "CACHLY_AML_KEY": "k"}
+        base.update(env)
+        patcher = patch.dict(os.environ, base, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        client = CachlyClient()
+        client._session.post = Mock(side_effect=lambda *a, **kw: _response(
+            200, {"success": True, "request_id": kw["json"]["request_id"]}))
+        return client
+
+    MSGS = [
+        {"role": "user", "content": "I move to Lyon yesterday.", "chat_time": "2024-03-05T10:00:00+00:00"},
+        {"role": "assistant", "content": "Welcome!", "chat_time": "2024-03-05T10:00:00+00:00"},
+    ]
+
+    def test_anchors_off_by_default_payload_unchanged(self):
+        c = self._client()
+        c.add([dict(m) for m in self.MSGS], "u", session_key="u_session_3")
+        sent = c._session.post.call_args.kwargs["json"]["messages"]
+        self.assertEqual(sent[0]["content"], "I move to Lyon yesterday.")
+
+    def test_anchor_text_session_turn_day(self):
+        c = self._client(CACHLY_ANCHORS="1")
+        c.add([dict(m) for m in self.MSGS], "u", session_key="u_session_3")
+        sent = c._session.post.call_args.kwargs["json"]["messages"]
+        self.assertEqual(sent[0]["content"], "[S003|T0000|2024-03-05] I move to Lyon yesterday.")
+        self.assertEqual(sent[1]["content"], "[S003|T0001|2024-03-05] Welcome!")
+
+    def test_anchor_keeps_timestamp_so_service_still_dates_relative_words(self):
+        # The service resolves "yesterday" from the message timestamp (gilt_ab). The anchor must
+        # not replace it.
+        c = self._client(CACHLY_ANCHORS="1")
+        c.add([dict(m) for m in self.MSGS], "u", session_key="u_session_3")
+        sent = c._session.post.call_args.kwargs["json"]["messages"]
+        ms = int(datetime(2024, 3, 5, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        self.assertTrue(all(m["timestamp"] == ms for m in sent))
+
+    def test_anchor_without_time_is_undated_and_warns(self):
+        c = self._client(CACHLY_ANCHORS="1")
+        with self.assertLogs("scripts.client_factory.cachly_client", level="WARNING") as logs:
+            c.add([{"role": "user", "content": "hi"}], "u", session_key="u_session_0")
+        sent = c._session.post.call_args.kwargs["json"]["messages"]
+        self.assertEqual(sent[0]["content"], "[S000|T0000|undated] hi")
+        self.assertNotIn("timestamp", sent[0])
+        self.assertIn("write time", logs.output[0])
+
+    def test_unparsable_time_warns_even_without_anchors(self):
+        c = self._client()
+        with self.assertLogs("scripts.client_factory.cachly_client", level="WARNING"):
+            c.add([{"role": "user", "content": "hi", "chat_time": "sometime last spring"}], "u")
+
+    def test_session_number_falls_back_to_a_counter_per_user(self):
+        c = self._client(CACHLY_ANCHORS="1")
+        c.add([{"role": "user", "content": "a", "chat_time": "2024-01-01"}], "u")
+        c.add([{"role": "user", "content": "b", "chat_time": "2024-01-02"}], "u")
+        c.add([{"role": "user", "content": "c", "chat_time": "2024-01-02"}], "other")
+        contents = [call.kwargs["json"]["messages"][0]["content"] for call in c._session.post.call_args_list]
+        self.assertEqual(contents, ["[S000|T0000|2024-01-01] a", "[S001|T0000|2024-01-02] b", "[S000|T0000|2024-01-02] c"])
+
+    def test_anchor_request_id_differs_from_plain(self):
+        plain, anchored = self._client(), self._client(CACHLY_ANCHORS="1")
+        plain.add([dict(m) for m in self.MSGS], "u")
+        anchored.add([dict(m) for m in self.MSGS], "u")
+        self.assertNotEqual(plain._session.post.call_args.kwargs["json"]["request_id"],
+                            anchored._session.post.call_args.kwargs["json"]["request_id"])
+
+    def test_beam_passes_session_key_to_cachly(self):
+        from scripts.utils.ingest_helpers import session_id_kwargs
+        self.assertEqual(session_id_kwargs("cachly", "u_session_4"), {"session_key": "u_session_4"})
+
+    # AML_SORT ----------------------------------------------------------
+    def _search(self, client, data, ordnung=None):
+        body = {"data": [{"content": t} for t in data]}
+        if ordnung:
+            body["ordnung"] = ordnung
+        client._session.post = Mock(return_value=_response(200, body))
+        return client.search("q", "u", 5).split("\n")
+
+    A = "[S002|T0003|2024-03-06] second"
+    B = "[S001|T0010|2024-03-05] first late turn"
+    C = "[S001|T0002|2024-03-05] first early turn"
+
+    def test_default_keeps_service_order(self):
+        self.assertEqual(self._search(self._client(), [self.A, self.B, self.C]), [self.A, self.B, self.C])
+
+    def test_chrono_sorts_by_session_then_turn_and_says_so(self):
+        out = self._search(self._client(AML_SORT="chrono"), [self.A, self.B, self.C])
+        self.assertEqual(out, [CachlyClient.TIME_ORDER_NOTE, self.C, self.B, self.A])
+
+    def test_chrono_is_numeric_not_lexical(self):
+        hi, lo = "[S010|T0001|2024-04-01] ten", "[S009|T0001|2024-03-31] nine"
+        out = self._search(self._client(AML_SORT="chrono"), [hi, lo])
+        self.assertEqual(out[1:], [lo, hi])
+
+    def test_chrono_unanchored_records_go_last_in_service_order(self):
+        out = self._search(self._client(AML_SORT="chrono"), ["plain 1", self.A, "plain 2", self.C])
+        self.assertEqual(out[1:], [self.C, self.A, "plain 1", "plain 2"])
+
+    def test_chrono_uses_first_anchor_of_a_multi_turn_chunk(self):
+        chunk = "[session of 5 March 2024] Original dialogue: [S001|T0004|2024-03-05] x [S001|T0005|2024-03-05] y"
+        out = self._search(self._client(AML_SORT="chrono"), [self.A, chunk])
+        self.assertEqual(out[1:], [chunk, self.A])
+
+    def test_chrono_empty_result_stays_empty(self):
+        self.assertEqual(self._search(self._client(AML_SORT="chrono"), []), [""])
+
+    def test_chrono_note_not_doubled_when_service_already_orders(self):
+        out = self._search(self._client(AML_SORT="chrono"), [self.A, self.C], ordnung="zeit")
+        self.assertEqual(out.count(CachlyClient.TIME_ORDER_NOTE), 1)
+
+    def test_bad_sort_value_is_refused(self):
+        with patch.dict(os.environ, {"CACHLY_AML_URL": URL, "CACHLY_AML_KEY": "k", "AML_SORT": "rank"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "AML_SORT"):
+                CachlyClient()
+
+
 if __name__ == "__main__":
     unittest.main()
