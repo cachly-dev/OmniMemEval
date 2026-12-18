@@ -62,7 +62,7 @@ _CHAT_TIME_LIBS = frozenset({
 
 _CONV_ID_LIBS = frozenset({"memos", "everos"})
 _SESSION_KEY_LIBS = frozenset({
-    "cognee", "backboard", "memorylake", "letta", "hindsight", "graphiti",
+    "cognee", "backboard", "memorylake", "letta", "hindsight", "graphiti", "cachly",
 })
 
 

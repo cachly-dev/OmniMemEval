@@ -84,6 +84,8 @@ A message that shares a photo keeps the photo description LoCoMo ships with it
 | --- | --- | --- |
 | `CACHLY_ADD_TIMEOUT` | `3600` | An add waits until all embeddings are written; long conversations take minutes. |
 | `CACHLY_SEARCH_TIMEOUT` | `120` | Seconds per search call. |
+| `CACHLY_ANCHORS` | unset | `1` puts a visible `[S003\|T0012\|2024-03-05]` anchor (session, turn, UTC day) before every added message. Opt-in, so LoCoMo runs stay unchanged. |
+| `AML_SORT` | unset | `chrono` orders the returned records by their anchors (session, then turn), oldest first, and says so in the first line. Needs `CACHLY_ANCHORS=1` at add time; records without an anchor stay at the end. |
 | `TOPK` | `20` | Records requested per query. |
 | `LLM_WORKERS` | `10` | Runner default. |
 
